@@ -19,5 +19,8 @@
 	"umotor_ksu": [
         ["*", "dev-3.1-bugfixed"],
         ["dev-3.1-bugfixed", "*"]
+    ],
+	"mdtp_gui": [
+        ["dev-1.0-meridian", "*"]
     ]
 }
