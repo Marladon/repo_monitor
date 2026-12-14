@@ -1,3 +1,6 @@
 @echo off
 python "repo_monitor.py"
-pause
+:wait
+set "tmp="
+set /p "tmp=Press Enter to close..."
+if not "%tmp%"=="" goto wait
