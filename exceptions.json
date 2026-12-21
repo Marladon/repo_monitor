@@ -14,11 +14,11 @@
         ["*", "dev-8.0-urmc"],
         ["dev-8.0-urmc", "*"],
 		["dev-6.0-mdrive_muv_special", "*"],
-		["dev-7.0-hex", "*"]
+		{"from": "dev-7.0-hex", "to": "*", "reason": "специфичные изменения под гекс, никуда не льём", "ticket": "#143209"}
     ],
 	"umotor_ksu": [
-        ["*", "dev-3.1-bugfixed"],
-        ["dev-3.1-bugfixed", "*"]
+        {"from": "*", "to": "dev-3.1-bugfixed", "reason": "ветка спецрелизов, не подливаем", "ticket": "#143209"},
+        {"from": "dev-3.1-bugfixed", "to": "*", "reason": "ветка спецрелизов, не подливаем", "ticket": "#143209"}
     ],
 	"mdtp_gui": [
         ["dev-1.0-meridian", "*"]

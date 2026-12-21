@@ -1,144 +1,111 @@
-import urllib.request
-import urllib.parse
-import json
-import ssl
-import io
-import os
+"""
+t-branches_check.py — t-ветки во всех репозиториях из таблицы.
+
+Если задан REDMINE_API_KEY (в .env или в окружении), для каждой t-ветки
+проверяется статус задачи в Redmine: ветки по закрытым задачам — кандидаты
+на слияние или удаление (по wiki t-ветки сливаются по завершении задачи).
+"""
+
 import re
-from openpyxl import load_workbook
-from pathlib import Path
+import sys
 
-# ENV
-def load_env():
-    env_file = Path(__file__).parent / ".env"
-    for line in env_file.read_text().splitlines():
-        if "=" in line and not line.startswith("#"):
-            key, val = line.split("=", 1)
-            os.environ[key.strip()] = val.strip()
+import monitor_core as core
 
-load_env()
-
-SHEET_ID = os.environ["SHEET_ID"]
-GITLAB_TOKEN = os.environ["GITLAB_TOKEN"]
-GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
-
-ctx = ssl._create_unverified_context()
-
-# API
-def api_get(url, headers):
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
-        return json.loads(resp.read())
+REDMINE_URL = "https://ximc.ru"
 
 
-def github_headers():
-    return {
-        "Authorization": f"token {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github.v3+json"
-    }
+def redmine_headers(key):
+    return {"X-Redmine-API-Key": key}
 
 
-def gitlab_headers():
-    return {"PRIVATE-TOKEN": GITLAB_TOKEN}
+def load_closed_statuses(key):
+    data = core.api_json(REDMINE_URL + "/issue_statuses.json", redmine_headers(key))
+    return set(s["id"] for s in data["issue_statuses"] if s.get("is_closed"))
 
 
-def parse_repo(url):
-    parts = url.rstrip("/").split("/")
-    return parts[-2], parts[-1]
-
-
-# SHEET
-def load_sheet():
-    url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=xlsx"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
-        return load_workbook(io.BytesIO(resp.read()))
-
-
-# BRANCHES
-def get_branches(url):
+def fetch_issue(issue_id, key):
     try:
-        namespace, repo = parse_repo(url)
-
-        if "github.com" in url:
-            data = api_get(
-                f"https://api.github.com/repos/{namespace}/{repo}/branches?per_page=100",
-                github_headers()
-            )
-            return [b["name"] for b in data]
-
-        else:
-            path = urllib.parse.quote(f"{namespace}/{repo}", safe="")
-            data = api_get(
-                f"https://gitlab.ximc.ru/api/v4/projects/{path}/repository/branches?per_page=100",
-                gitlab_headers()
-            )
-            return [b["name"] for b in data]
-
-    except Exception:
-        return None
+        data = core.api_json("%s/issues/%s.json" % (REDMINE_URL, issue_id), redmine_headers(key))
+        return data["issue"]
+    except core.ApiError as e:
+        if e.code in (403, 404):
+            return None
+        raise
 
 
-# T-BRANCH FILTER
-T_BRANCH_PATTERN = re.compile(r"^t-\d+.*$")
+def main():
+    def progress(done, total, repo):
+        sys.stdout.write("\r" + ("  [%d/%d] %s" % (done, total, repo.name))[:78].ljust(78))
+        sys.stdout.flush()
 
+    print("Загружаю таблицу...")
+    repos, _ = core.load_sheet_repos()
+    results = core.parallel_map(lambda r: r.branches(), repos, progress)
+    sys.stdout.write("\r" + " " * 78 + "\r")
 
-def get_t_branches(branches):
-    if branches is None:
-        return None
-    return [b for b in branches if T_BRANCH_PATTERN.match(b)]
+    found, errors = [], []
+    for repo, res in zip(repos, results):
+        if isinstance(res, Exception):
+            errors.append("%s (%s)" % (repo.name, core.error_reason(res)))
+            continue
+        t = sorted(b for b in res if b.startswith("t-"))
+        if t:
+            found.append((repo.name, t))
 
+    key = core.env("REDMINE_API_KEY", required=False)
+    issues = {}
+    closed = set()
+    if key and found:
+        ids = sorted(set(int(m.group(1)) for _, ts in found for b in ts
+                         for m in [core.T_RE.match(b)] if m))
+        print("Проверяю задачи в Redmine: %d..." % len(ids))
+        closed = load_closed_statuses(key)
+        for issue_id, issue in zip(ids, core.parallel_map(lambda i: fetch_issue(i, key), ids)):
+            issues[issue_id] = issue
 
-# MAIN
-print("Loading spreadsheet...")
+    def describe(branch):
+        m = core.T_RE.match(branch)
+        if not m:
+            return "", "  имя не по шаблону wiki, номер задачи не определён"
+        bad = ""
+        if not key:
+            return "", bad
+        issue = issues.get(int(m.group(1)))
+        if isinstance(issue, Exception):
+            return "ошибка Redmine: %s" % core.error_reason(issue), bad
+        if issue is None:
+            return "задача не найдена или нет доступа", bad
+        status = issue["status"]["name"]
+        prefix = "ЗАКРЫТА" if issue["status"]["id"] in closed else "открыта"
+        return "%s (%s) — %s" % (prefix, status, issue["subject"][:60]), bad
 
-wb = load_sheet()
-ws = wb.active
-
-repos = []
-for row in ws.iter_rows(min_row=2):
-    cell = row[0]
-    if cell.value and cell.hyperlink:
-        repos.append({
-            "name": cell.value,
-            "url": cell.hyperlink.target
-        })
-
-print(f"Total repos: {len(repos)}")
-
-print("\n" + "=" * 50)
-print("Репозитории с t-ветками")
-print("=" * 50)
-
-found = []
-errors = []
-
-for repo in repos:
-    name, url = repo["name"], repo["url"]
-    print(f"Checking {name}...", end="\r")
-
-    branches = get_branches(url)
-    t_branches = get_t_branches(branches)
-
-    if t_branches is None:
-        errors.append(name)
-    elif t_branches:
-        found.append((name, sorted(t_branches)))
-
-print(" " * 50)
-
-if found:
+    print("=" * 50)
+    print("Репозитории с t-ветками")
+    print("=" * 50)
+    closed_list = []
     for name, branches in found:
-        print(f"{name}:")
+        print("%s:" % name)
         for b in branches:
-            print(f"  - {b}")
+            status, bad = describe(b)
+            print("  - %s%s%s" % (b, "  " + status if status else "", bad))
+            if status.startswith("ЗАКРЫТА"):
+                closed_list.append("%s: %s" % (name, b))
         print()
-else:
-    print("Репозиториев с t-ветками не найдено")
+    if not found:
+        print("Репозиториев с t-ветками не найдено")
 
-if errors:
-    print(f"\nОшибки API ({len(errors)}):")
-    for e in errors:
-        print(f"  - {e}")
+    if not key:
+        print("REDMINE_API_KEY не задан — статусы задач не проверялись.")
+    elif closed_list:
+        print("=" * 50)
+        print("t-ветки по закрытым задачам (%d) — слить или удалить" % len(closed_list))
+        print("=" * 50)
+        for x in closed_list:
+            print("  " + x)
 
-print(f"\nГотово. Найдено репозиториев: {len(found)}")
+    if errors:
+        print("\nОшибки API (%d): %s" % (len(errors), ", ".join(errors)))
+
+
+if __name__ == "__main__":
+    main()
